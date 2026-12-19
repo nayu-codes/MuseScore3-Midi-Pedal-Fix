@@ -1,12 +1,8 @@
 import mido
-import sys
 import os
+import math
 import argparse
 from bisect import bisect_right
-
-
-def is_note_event(msg):
-    return msg.type in ('note_on', 'note_off')
 
 
 def build_tempo_map(mid):
@@ -77,7 +73,63 @@ def seconds_between_ticks(start_tick, end_tick, ticks_per_beat, segments, starts
 def seconds_to_ticks(seconds, tempo, ticks_per_beat):
     if seconds <= 0:
         return 0
-    return int((seconds * 1_000_000.0 * ticks_per_beat + tempo - 1) // tempo)
+    return math.ceil((seconds * 1_000_000.0 * ticks_per_beat) / tempo)
+
+
+def tick_after_seconds(start_tick, target_seconds, ticks_per_beat, segments, starts):
+    if target_seconds <= 1e-12:
+        return start_tick
+
+    remaining = target_seconds
+    current_tick = start_tick
+
+    while remaining > 1e-12:
+        idx = bisect_right(starts, current_tick) - 1
+        if idx < 0:
+            idx = 0
+
+        _, tempo = segments[idx]
+        if idx + 1 < len(segments):
+            next_change = segments[idx + 1][0]
+            seg_ticks = next_change - current_tick
+            seg_seconds = (seg_ticks * tempo) / (1_000_000.0 * ticks_per_beat)
+            if seg_seconds < remaining:
+                remaining -= seg_seconds
+                current_tick = next_change
+                continue
+
+        needed_ticks = seconds_to_ticks(remaining, tempo, ticks_per_beat)
+        return current_tick + needed_ticks
+
+    return current_tick
+
+
+def tick_before_seconds(end_tick, target_seconds, ticks_per_beat, segments, starts):
+    if target_seconds <= 1e-12 or end_tick <= 0:
+        return end_tick
+
+    remaining = target_seconds
+    current_tick = end_tick
+
+    while remaining > 1e-12 and current_tick > 0:
+        idx = bisect_right(starts, current_tick - 1) - 1
+        if idx < 0:
+            idx = 0
+
+        segment_start, tempo = segments[idx]
+        seg_start = max(0, segment_start)
+        seg_ticks = current_tick - seg_start
+        seg_seconds = (seg_ticks * tempo) / (1_000_000.0 * ticks_per_beat)
+
+        if idx > 0 and seg_seconds < remaining:
+            remaining -= seg_seconds
+            current_tick = seg_start
+            continue
+
+        needed_ticks = seconds_to_ticks(remaining, tempo, ticks_per_beat)
+        return max(0, current_tick - needed_ticks)
+
+    return max(0, current_tick)
 
 
 def normalize_gap_mode(mode):
@@ -107,6 +159,9 @@ def process_track_absolute_pedal_gap(
     gap_mode,
     debug=False,
 ):
+    if gap_mode not in ('delay_next', 'shorten_previous', 'both'):
+        raise ValueError(f"Unsupported gap mode: {gap_mode}")
+
     events = []
     abs_tick = 0
     for order, msg in enumerate(track):
@@ -117,84 +172,176 @@ def process_track_absolute_pedal_gap(
             'msg': msg.copy(time=0),
         })
 
-    total_adjustments = 0
-    total_gap_ticks = 0
+    eot_events = [ev for ev in events if ev['msg'].type == 'end_of_track']
+    max_track_tick = eot_events[-1]['abs'] if eot_events else None
 
-    if gap_mode not in ('shorten_previous', 'both'):
-        raise ValueError(f"Unsupported absolute-gap mode: {gap_mode}")
-
-    last_val = 0
-    last_pedal_up_event = None
-    last_pedal_down_tick = None
-
+    # Group CC 64 (sustain pedal) events per MIDI channel so multiple channels
+    # in the same track don't interfere with each other.
+    cc64_by_channel = {}
     for ev in events:
         msg = ev['msg']
         if msg.type == 'control_change' and msg.control == 64:
+            cc64_by_channel.setdefault(msg.channel, []).append(ev)
+
+    total_adjustments = 0
+    total_gap_ticks = 0
+
+    for channel, cc_events in cc64_by_channel.items():
+        last_val = 0
+        last_pedal_up_event = None
+        last_pedal_down_tick = None
+
+        for i, ev in enumerate(cc_events):
+            msg = ev['msg']
             if msg.value < 64:
                 last_pedal_up_event = ev
 
-            if msg.value >= 64 and last_val < 64:
-                if last_pedal_up_event is not None:
-                    up_tick = last_pedal_up_event['abs']
-                    down_tick = ev['abs']
-                    elapsed_seconds = seconds_between_ticks(
-                        up_tick,
-                        down_tick,
-                        ticks_per_beat,
-                        tempo_segments,
-                        tempo_starts,
-                    )
+            if msg.value >= 64 and last_val < 64 and last_pedal_up_event is not None:
+                up_tick = last_pedal_up_event['abs']
+                down_tick = ev['abs']
+                elapsed_seconds = seconds_between_ticks(
+                    up_tick,
+                    down_tick,
+                    ticks_per_beat,
+                    tempo_segments,
+                    tempo_starts,
+                )
 
-                    if elapsed_seconds < gap_seconds:
-                        missing_seconds = gap_seconds - elapsed_seconds
-                        current_tempo = tempo_at_tick(
-                            down_tick,
+                if elapsed_seconds < gap_seconds:
+                    missing_seconds = gap_seconds - elapsed_seconds
+
+                    # Lower bound for moving pedal-up earlier: don't cross the
+                    # previous pedal-down on this channel (or tick 0).
+                    min_up_tick = 0 if last_pedal_down_tick is None else last_pedal_down_tick
+
+                    # Upper bound for delaying pedal-down: don't cross the next
+                    # CC 64 event on this channel or the track's end_of_track.
+                    max_down_tick = cc_events[i + 1]['abs'] if i + 1 < len(cc_events) else None
+                    if max_track_tick is not None:
+                        max_down_tick = (
+                            max_track_tick
+                            if max_down_tick is None
+                            else min(max_down_tick, max_track_tick)
+                        )
+
+                    new_up_tick = up_tick
+                    new_down_tick = down_tick
+
+                    if gap_mode == 'shorten_previous':
+                        target_up = tick_before_seconds(
+                            up_tick,
+                            missing_seconds,
+                            ticks_per_beat,
                             tempo_segments,
                             tempo_starts,
                         )
-                        needed_ticks = seconds_to_ticks(
+                        new_up_tick = max(min_up_tick, target_up)
+                    elif gap_mode == 'delay_next':
+                        target_down = tick_after_seconds(
+                            down_tick,
                             missing_seconds,
-                            current_tempo,
                             ticks_per_beat,
+                            tempo_segments,
+                            tempo_starts,
+                        )
+                        new_down_tick = (
+                            target_down
+                            if max_down_tick is None
+                            else min(max_down_tick, target_down)
+                        )
+                    else:  # 'both' (centered)
+                        half_seconds = missing_seconds / 2.0
+                        target_up = tick_before_seconds(
+                            up_tick,
+                            half_seconds,
+                            ticks_per_beat,
+                            tempo_segments,
+                            tempo_starts,
+                        )
+                        new_up_tick = max(min_up_tick, target_up)
+
+                        remaining_seconds = max(
+                            0.0,
+                            gap_seconds
+                            - seconds_between_ticks(
+                                new_up_tick,
+                                down_tick,
+                                ticks_per_beat,
+                                tempo_segments,
+                                tempo_starts,
+                            ),
+                        )
+                        target_down = tick_after_seconds(
+                            down_tick,
+                            remaining_seconds,
+                            ticks_per_beat,
+                            tempo_segments,
+                            tempo_starts,
+                        )
+                        new_down_tick = (
+                            target_down
+                            if max_down_tick is None
+                            else min(max_down_tick, target_down)
                         )
 
-                        planned_shorten = needed_ticks if gap_mode == 'shorten_previous' else needed_ticks // 2
-                        planned_delay = 0 if gap_mode == 'shorten_previous' else (needed_ticks - planned_shorten)
+                        # If delaying was capped, shift pedal-up earlier further
+                        # if room remains so the requested gap is still reached.
+                        still_missing = max(
+                            0.0,
+                            gap_seconds
+                            - seconds_between_ticks(
+                                new_up_tick,
+                                new_down_tick,
+                                ticks_per_beat,
+                                tempo_segments,
+                                tempo_starts,
+                            ),
+                        )
+                        if still_missing > 1e-12 and new_up_tick > min_up_tick:
+                            extra_target_up = tick_before_seconds(
+                                new_up_tick,
+                                still_missing,
+                                ticks_per_beat,
+                                tempo_segments,
+                                tempo_starts,
+                            )
+                            new_up_tick = max(min_up_tick, extra_target_up)
 
-                        min_up_tick = 0 if last_pedal_down_tick is None else last_pedal_down_tick
-                        max_shift = max(0, up_tick - min_up_tick)
-                        actual_shortened = min(planned_shorten, max_shift)
-                        actual_delayed = planned_delay
+                    actual_shortened = up_tick - new_up_tick
+                    actual_delayed = new_down_tick - down_tick
 
-                        # If shorten is capped, move the remainder into delay so
-                        # the enforced gap is still reached in 'both' mode.
-                        if gap_mode == 'both' and actual_shortened < planned_shorten:
-                            actual_delayed += (planned_shorten - actual_shortened)
+                    if actual_shortened > 0:
+                        last_pedal_up_event['abs'] = new_up_tick
+                    if actual_delayed > 0:
+                        ev['abs'] = new_down_tick
 
-                        if actual_shortened > 0:
-                            last_pedal_up_event['abs'] = up_tick - actual_shortened
-
-                        if actual_delayed > 0:
-                            ev['abs'] = down_tick + actual_delayed
-
+                    if actual_shortened > 0 or actual_delayed > 0:
                         total_adjustments += 1
                         total_gap_ticks += (actual_shortened + actual_delayed)
 
-                        if debug:
-                            final_gap = elapsed_seconds + ((actual_shortened + actual_delayed) * current_tempo) / (1_000_000.0 * ticks_per_beat)
-                            print(
-                                f"[debug] track={track_index} tick={down_tick} "
-                                f"elapsed={elapsed_seconds:.6f}s needed_ticks={needed_ticks} "
-                                f"shortened={actual_shortened} delayed={actual_delayed} "
-                                f"final_gap≈{final_gap:.6f}s"
-                            )
+                    if debug:
+                        final_gap = seconds_between_ticks(
+                            new_up_tick,
+                            new_down_tick,
+                            ticks_per_beat,
+                            tempo_segments,
+                            tempo_starts,
+                        )
+                        print(
+                            f"[debug] track={track_index} ch={channel} tick={down_tick} "
+                            f"elapsed={elapsed_seconds:.6f}s "
+                            f"shortened={actual_shortened} delayed={actual_delayed} "
+                            f"final_gap={final_gap:.6f}s"
+                        )
 
             if msg.value >= 64:
                 last_pedal_down_tick = ev['abs']
 
             last_val = msg.value
 
-    events.sort(key=lambda item: (item['abs'], item['order']))
+    # Re-sort events by absolute tick, keeping end_of_track after any other event
+    # at the same tick and preserving original relative order otherwise.
+    events.sort(key=lambda item: (item['abs'], item['msg'].type == 'end_of_track', item['order']))
 
     new_track = mido.MidiTrack()
     prev_abs = 0
@@ -205,7 +352,97 @@ def process_track_absolute_pedal_gap(
 
     return new_track, total_adjustments, total_gap_ticks
 
-def process_pedal(input_file, output_file, gap_seconds=0.15, gap_mode='delay_next', debug=False):
+
+def is_initial_setup_event(msg):
+    if msg.type == 'end_of_track':
+        return False
+    if msg.is_meta:
+        return True
+    if msg.type in ('program_change', 'sysex'):
+        return True
+    if msg.type == 'control_change' and msg.control != 64:
+        return True
+    return False
+
+
+def add_track_buffers(tracks, ticks_per_beat, start_buffer_beats=0.0, end_buffer_beats=0.0):
+    if start_buffer_beats < 0 or end_buffer_beats < 0:
+        raise ValueError("Buffer lengths must be non-negative.")
+
+    start_ticks = int(round(start_buffer_beats * ticks_per_beat))
+    end_ticks = int(round(end_buffer_beats * ticks_per_beat))
+
+    if start_ticks == 0 and end_ticks == 0:
+        return tracks, 0, 0
+
+    parsed_tracks = []
+    global_end_tick = 0
+
+    for track in tracks:
+        events = []
+        eot_msg = None
+        abs_tick = 0
+        track_end_tick = 0
+
+        for order, msg in enumerate(track):
+            abs_tick += msg.time
+            if msg.type == 'end_of_track':
+                eot_msg = msg.copy(time=0)
+                if abs_tick > track_end_tick:
+                    track_end_tick = abs_tick
+                continue
+
+            new_abs = abs_tick
+            if start_ticks > 0 and not (abs_tick == 0 and is_initial_setup_event(msg)):
+                new_abs += start_ticks
+
+            if new_abs > track_end_tick:
+                track_end_tick = new_abs
+
+            events.append({
+                'abs': new_abs,
+                'order': order,
+                'msg': msg.copy(time=0),
+            })
+
+        # Keep track end aligned with the shifted timeline even if the track
+        # only had setup events / end_of_track at tick 0.
+        shifted_orig_end = abs_tick + start_ticks if abs_tick > 0 else track_end_tick
+        track_end_tick = max(track_end_tick, shifted_orig_end)
+        if track_end_tick > global_end_tick:
+            global_end_tick = track_end_tick
+
+        parsed_tracks.append((events, eot_msg))
+
+    target_end_tick = global_end_tick + end_ticks
+    buffered_tracks = []
+
+    for events, eot_msg in parsed_tracks:
+        events.sort(key=lambda item: (item['abs'], item['order']))
+        new_track = mido.MidiTrack()
+        prev_abs = 0
+
+        for ev in events:
+            delta = ev['abs'] - prev_abs
+            prev_abs = ev['abs']
+            new_track.append(ev['msg'].copy(time=delta))
+
+        eot = eot_msg if eot_msg is not None else mido.MetaMessage('end_of_track', time=0)
+        new_track.append(eot.copy(time=max(0, target_end_tick - prev_abs)))
+        buffered_tracks.append(new_track)
+
+    return buffered_tracks, start_ticks, end_ticks
+
+
+def process_pedal(
+    input_file,
+    output_file,
+    gap_seconds=0.15,
+    gap_mode='delay_next',
+    start_buffer_beats=2.0,
+    end_buffer_beats=4.0,
+    debug=False,
+):
     if not os.path.exists(input_file):
         print(f"Error: Input file '{input_file}' not found.")
         return
@@ -213,163 +450,49 @@ def process_pedal(input_file, output_file, gap_seconds=0.15, gap_mode='delay_nex
     mid = mido.MidiFile(input_file)
     new_mid = mido.MidiFile(type=mid.type, ticks_per_beat=mid.ticks_per_beat)
     tempo_segments, tempo_starts = build_tempo_map(mid)
-    
+
     print(f"--- Processing: {input_file} ---")
 
     total_adjustments = 0
     total_gap_ticks = 0
-
-    apply_shorten = gap_mode in ('shorten_previous', 'both')
-    apply_delay = gap_mode in ('delay_next', 'both')
+    processed_tracks = []
 
     for track_index, track in enumerate(mid.tracks):
-        if gap_mode in ('shorten_previous', 'both'):
-            new_track, track_adjustments, track_gap_ticks = process_track_absolute_pedal_gap(
-                track,
-                track_index,
-                mid.ticks_per_beat,
-                tempo_segments,
-                tempo_starts,
-                gap_seconds,
-                gap_mode,
-                debug=debug,
-            )
-            new_mid.tracks.append(new_track)
-            total_adjustments += track_adjustments
-            total_gap_ticks += track_gap_ticks
-            continue
+        new_track, track_adjustments, track_gap_ticks = process_track_absolute_pedal_gap(
+            track,
+            track_index,
+            mid.ticks_per_beat,
+            tempo_segments,
+            tempo_starts,
+            gap_seconds,
+            gap_mode,
+            debug=debug,
+        )
+        processed_tracks.append(new_track)
+        total_adjustments += track_adjustments
+        total_gap_ticks += track_gap_ticks
 
-        new_track = mido.MidiTrack()
-        new_mid.tracks.append(new_track)
-        
-        last_val = 0
-        last_pedal_up_abs_tick = None
-        last_pedal_up_new_track_idx = None  # Index in new_track where pedal-up was appended
-        time_debt = 0 # Tracks how much we've shifted the timeline
-        original_abs_tick = 0
-        
-        for msg in track:
-            original_delta = msg.time
-            original_abs_tick += original_delta
-
-            # 1. Apply any pending 'time debt' to this message's delta time.
-            # If this delta is too small, carry the remaining debt forward.
-            if time_debt > 0:
-                paid = min(msg.time, time_debt)
-                msg.time -= paid
-                time_debt -= paid
-            
-            # 2. Check for Sustain Pedal (CC 64)
-            if msg.type == 'control_change' and msg.control == 64:
-                if msg.value < 64:
-                    last_pedal_up_abs_tick = original_abs_tick
-                    # Record where the pedal-up will be stored in new_track (appended at end of loop)
-                    last_pedal_up_new_track_idx = len(new_track)
-
-                # If Pedal Down (>=64) follows Pedal Up (<64)
-                if msg.value >= 64 and last_val < 64:
-                    if last_pedal_up_abs_tick is not None:
-                        elapsed_seconds = seconds_between_ticks(
-                            last_pedal_up_abs_tick,
-                            original_abs_tick,
-                            mid.ticks_per_beat,
-                            tempo_segments,
-                            tempo_starts,
-                        )
-
-                        if elapsed_seconds < gap_seconds:
-                            missing_seconds = gap_seconds - elapsed_seconds
-                            current_tempo = tempo_at_tick(
-                                original_abs_tick,
-                                tempo_segments,
-                                tempo_starts,
-                            )
-                            needed_ticks = seconds_to_ticks(
-                                missing_seconds,
-                                current_tempo,
-                                mid.ticks_per_beat,
-                            )
-                        else:
-                            needed_ticks = 0
-
-                    else:
-                        needed_ticks = 0
-
-                    if needed_ticks > 0:
-                        actual_shortened = 0
-                        actual_delayed = 0
-                        planned_shorten = 0
-
-                        if apply_shorten:
-                            # How many ticks to pull from events before the pedal-up.
-                            # 'both' splits: half from previous, half to next.
-                            planned_shorten = needed_ticks if gap_mode == 'shorten_previous' else needed_ticks // 2
-                            pu_idx = last_pedal_up_new_track_idx
-
-                            if pu_idx is not None and pu_idx < len(new_track):
-                                # Note-safe shortening: only steal from the pedal-up and
-                                # immediately preceding non-note events.  If we would have
-                                # to cross a note event, stop. This guarantees note timings
-                                # are never changed by shorten_previous/both.
-                                remaining_to_steal = planned_shorten
-                                steal_idx = pu_idx
-                                while steal_idx >= 0 and remaining_to_steal > 0:
-                                    if steal_idx != pu_idx and is_note_event(new_track[steal_idx]):
-                                        break
-
-                                    can_steal = min(new_track[steal_idx].time, remaining_to_steal)
-                                    if can_steal > 0:
-                                        new_track[steal_idx].time -= can_steal
-                                        actual_shortened += can_steal
-                                        remaining_to_steal -= can_steal
-                                    steal_idx -= 1
-
-                                if actual_shortened > 0:
-                                    # Compensate the first event after the pedal-up so all
-                                    # subsequent events remain at their original absolute positions.
-                                    next_idx = pu_idx + 1
-                                    if next_idx < len(new_track):
-                                        new_track[next_idx].time += actual_shortened
-                                    else:
-                                        # Pedal-down is the immediately next event; compensate it.
-                                        msg.time += actual_shortened
-
-                        if apply_delay:
-                            # How many ticks to add to the next pedal-down.
-                            # 'both' uses ceiling(needed_ticks / 2) so that shorten + delay == needed_ticks.
-                            delay_ticks = needed_ticks if gap_mode == 'delay_next' else (needed_ticks - needed_ticks // 2)
-                            # If shortening was capped (e.g., pedal-up delta too small),
-                            # add the remainder to delay so the minimum gap is still enforced.
-                            if gap_mode == 'both' and actual_shortened < planned_shorten:
-                                delay_ticks += (planned_shorten - actual_shortened)
-                            msg.time += delay_ticks
-                            # We must subtract this added time from the NEXT message
-                            time_debt += delay_ticks
-                            actual_delayed = delay_ticks
-
-                        achieved_ticks = actual_shortened + actual_delayed
-                        total_adjustments += 1
-                        total_gap_ticks += achieved_ticks
-
-                        if debug:
-                            final_gap = elapsed_seconds + (achieved_ticks * current_tempo) / (1_000_000.0 * mid.ticks_per_beat)
-                            print(
-                                f"[debug] track={track_index} tick={original_abs_tick} "
-                                f"elapsed={elapsed_seconds:.6f}s needed_ticks={needed_ticks} "
-                                f"shortened={actual_shortened} delayed={actual_delayed} "
-                                f"final_gap≈{final_gap:.6f}s"
-                            )
-                
-                last_val = msg.value
-            
-            new_track.append(msg)
+    processed_tracks, start_ticks, end_ticks = add_track_buffers(
+        processed_tracks,
+        mid.ticks_per_beat,
+        start_buffer_beats=start_buffer_beats,
+        end_buffer_beats=end_buffer_beats,
+    )
+    for track in processed_tracks:
+        new_mid.tracks.append(track)
 
     new_mid.save(output_file)
     print(
         f"--- Summary: adjusted {total_adjustments} pedal transitions, "
         f"enforced {total_gap_ticks} total gap ticks ---"
     )
+    if start_ticks > 0 or end_ticks > 0:
+        print(
+            f"--- Buffers: added {start_buffer_beats:g} beats ({start_ticks} ticks) at start, "
+            f"{end_buffer_beats:g} beats ({end_ticks} ticks) at end ---"
+        )
     print(f"--- Success! Notes are preserved. Saved to {output_file} ---")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
@@ -394,6 +517,18 @@ if __name__ == "__main__":
         ),
     )
     parser.add_argument(
+        "--start-beats",
+        type=float,
+        default=2.0,
+        help="Silent buffer to add at the start in beats (default: 2.0, 0 to disable)",
+    )
+    parser.add_argument(
+        "--end-beats",
+        type=float,
+        default=4.0,
+        help="Silent buffer to add at the end in beats (default: 4.0, 0 to disable)",
+    )
+    parser.add_argument(
         "-d",
         "--debug",
         action="store_true",
@@ -407,7 +542,11 @@ if __name__ == "__main__":
     except ValueError as exc:
         parser.error(str(exc))
 
-    output_file = args.input.replace(".mid", "_pedalfix.mid")
+    if args.start_beats < 0 or args.end_beats < 0:
+        parser.error("--start-beats and --end-beats must be non-negative.")
+
+    base, ext = os.path.splitext(args.input)
+    output_file = f"{base}_pedalfix{ext or '.mid'}"
     # If file already exists, append a number to avoid overwriting
     if os.path.exists(output_file):
         base, ext = os.path.splitext(output_file)
@@ -416,4 +555,12 @@ if __name__ == "__main__":
             i += 1
         output_file = f"{base}_{i}{ext}"
 
-    process_pedal(args.input, output_file, gap_seconds=args.gap_seconds, gap_mode=gap_mode, debug=args.debug)
+    process_pedal(
+        args.input,
+        output_file,
+        gap_seconds=args.gap_seconds,
+        gap_mode=gap_mode,
+        start_buffer_beats=args.start_beats,
+        end_buffer_beats=args.end_beats,
+        debug=args.debug,
+    )
